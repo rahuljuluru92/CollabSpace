@@ -1,4 +1,5 @@
 import { Types } from "mongoose";
+import { roleOf } from "../auth/permissions";
 
 /** Characters of content shown on the dashboard instead of the full document. */
 export const PREVIEW_LENGTH = 280;
@@ -8,6 +9,7 @@ type WorkspaceLike = {
   name: string;
   ownerId: Types.ObjectId;
   members: Types.ObjectId[];
+  viewers?: Types.ObjectId[];
   content: string;
   version: number;
   updatedAt: Date;
@@ -22,23 +24,14 @@ type ActivityLike = {
   createdAt: Date;
 };
 
-export function isWorkspaceMember(
-  userId: string,
-  workspace: { ownerId: { toString(): string }; members: { toString(): string }[] }
-) {
-  return (
-    workspace.ownerId.toString() === userId ||
-    workspace.members.some((m) => m.toString() === userId)
-  );
-}
-
-/** Full workspace, including its content. */
-export function serializeWorkspace(ws: WorkspaceLike) {
+/** Full workspace, including its content, as seen by `userId` (their `role` included). */
+export function serializeWorkspace(ws: WorkspaceLike, userId: string) {
   return {
     id: ws._id.toString(),
     name: ws.name,
     ownerId: ws.ownerId.toString(),
     members: ws.members.map((m) => m.toString()),
+    role: roleOf(userId, ws),
     content: ws.content,
     version: ws.version,
     updatedAt: ws.updatedAt.toISOString()
@@ -47,13 +40,15 @@ export function serializeWorkspace(ws: WorkspaceLike) {
 
 /** Dashboard entry: a short preview instead of the whole document. */
 export function serializeWorkspaceSummary(
-  ws: Omit<WorkspaceLike, "content"> & { preview?: string; content?: string }
+  ws: Omit<WorkspaceLike, "content"> & { preview?: string; content?: string },
+  userId: string
 ) {
   return {
     id: ws._id.toString(),
     name: ws.name,
     ownerId: ws.ownerId.toString(),
     members: ws.members.map((m) => m.toString()),
+    role: roleOf(userId, ws),
     preview: ws.preview ?? (ws.content ?? "").slice(0, PREVIEW_LENGTH),
     version: ws.version,
     updatedAt: ws.updatedAt.toISOString()

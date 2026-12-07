@@ -1,5 +1,5 @@
 import http from "http";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -12,6 +12,15 @@ import workspaceRoutes from "./routes/workspaces";
 import { errorHandler, notFound } from "./middleware/errors";
 import { lifecycle } from "./lifecycle";
 import { logger } from "./logger";
+import { metrics } from "./metrics";
+
+/** Constant-time comparison of a presented bearer token with the configured one. */
+function tokenMatches(presented: string | undefined, expected: string) {
+  if (!presented) return false;
+  const a = createHash("sha256").update(presented).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
 
 /** Builds the Express app, HTTP server and Socket.IO server (without listening). */
 export function createServer(config: AppConfig) {
@@ -35,7 +44,9 @@ export function createServer(config: AppConfig) {
       },
       customLogLevel: (_req, res, err) =>
         err || res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info",
-      autoLogging: { ignore: (req) => req.url?.startsWith("/health") ?? false },
+      autoLogging: {
+        ignore: (req) => (req.url?.startsWith("/health") || req.url === "/metrics") ?? false
+      },
       // Keep request logs short: no headers, cookies or bodies.
       serializers: {
         req: (req: { id: string; method: string; url: string }) => ({
@@ -64,6 +75,18 @@ export function createServer(config: AppConfig) {
     const ready = db === "up" && !shuttingDown;
     res.status(ready ? 200 : 503).json({ ok: ready, db, shuttingDown });
   });
+  // Prometheus metrics, only when METRICS_TOKEN is configured, and only with that token.
+  if (config.metricsToken) {
+    const token = config.metricsToken;
+    app.get("/metrics", (req, res) => {
+      const header = req.headers.authorization;
+      const presented = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+      if (!tokenMatches(presented, token)) {
+        return res.status(401).json({ error: "Invalid metrics token" });
+      }
+      res.type("text/plain; version=0.0.4").send(metrics.render());
+    });
+  }
   app.use("/api/auth", createAuthRouter(config.authRateLimit));
   app.use("/api/workspaces", workspaceRoutes);
   app.use(notFound);

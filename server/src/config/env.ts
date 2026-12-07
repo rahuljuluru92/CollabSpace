@@ -10,6 +10,8 @@ export type AppConfig = {
   isProduction: boolean;
   /** Per-IP limit for the login/register endpoints. */
   authRateLimit: { windowMs: number; max: number };
+  /** Bearer token for GET /metrics; the endpoint is off when unset. */
+  metricsToken: string | null;
 };
 
 const DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
@@ -52,5 +54,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("AUTH_RATE_LIMIT_WINDOW_MS must be a positive integer");
   }
 
-  return { port, mongoUri, jwtSecret, corsOrigins, isProduction, authRateLimit };
+  const metricsToken = env.METRICS_TOKEN?.trim() || null;
+  if (metricsToken && metricsToken.length < 16) {
+    throw new Error("METRICS_TOKEN must be at least 16 characters");
+  }
+
+  return { port, mongoUri, jwtSecret, corsOrigins, isProduction, authRateLimit, metricsToken };
 }

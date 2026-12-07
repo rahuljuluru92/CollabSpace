@@ -8,7 +8,9 @@ export const LIMITS = {
   passwordMax: 128,
   // Characters. Even fully JSON-escaped this stays under the 2MB socket message
   // cap, and far below MongoDB's 16MB document limit. Mirrored in the client.
-  contentMax: 200_000
+  contentMax: 200_000,
+  // Characters per chat message. Mirrored in the client.
+  chatMessageMax: 2_000
 } as const;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -42,6 +44,13 @@ export function isValidPassword(value: unknown): value is string {
 /** Client-generated id for one edit (UUID or similar). */
 export function isEditId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
+/** A chat message: non-blank text, at most `LIMITS.chatMessageMax` characters once trimmed. */
+export function isValidChatText(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  return text.length > 0 && text.length <= LIMITS.chatMessageMax;
 }
 
 export function isValidContent(value: unknown): value is string {

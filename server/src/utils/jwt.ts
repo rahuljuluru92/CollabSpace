@@ -20,6 +20,14 @@ export function signUser(payload: UserPayload) {
 
 /** Verifies a token and returns its user payload, or null if it is invalid/expired. */
 export function verifyUserToken(token: string): UserPayload | null {
+  return verifyUserSession(token)?.user ?? null;
+}
+
+/**
+ * Like verifyUserToken, but also returns when the token expires (ms since
+ * epoch), so long-lived socket connections can be closed at that moment.
+ */
+export function verifyUserSession(token: string): { user: UserPayload; expiresAt: number } | null {
   try {
     const decoded = jwt.verify(token, getSecret(), { algorithms: [ALGORITHM] });
     if (typeof decoded !== "object" || decoded === null) return null;
@@ -27,7 +35,9 @@ export function verifyUserToken(token: string): UserPayload | null {
     if (typeof id !== "string" || typeof name !== "string" || typeof email !== "string") {
       return null;
     }
-    return { id, name, email };
+    // signUser always sets `exp`; a token without one is not ours.
+    if (typeof decoded.exp !== "number") return null;
+    return { user: { id, name, email }, expiresAt: decoded.exp * 1000 };
   } catch {
     return null;
   }

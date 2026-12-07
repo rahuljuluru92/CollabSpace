@@ -1,11 +1,31 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Socket } from "socket.io-client";
-import type { ActivityLog, PresenceUser, User, Workspace } from "../types";
+import type {
+  ActivityLog,
+  AssignableRole,
+  ChatMessage,
+  Member,
+  PresenceUser,
+  Role,
+  User,
+  Workspace
+} from "../types";
 import { createSocket } from "../lib/socket";
-import { ApiError, fetchActivity, fetchWorkspace, inviteMember } from "../lib/api";
+import {
+  ApiError,
+  fetchActivity,
+  fetchMessages,
+  fetchWorkspace,
+  inviteMember,
+  removeMember,
+  updateMemberRole
+} from "../lib/api";
 import { DocSync, type UpdateAck } from "../lib/docSync";
+import { ChatSession, type ChatAck, type ChatState } from "../lib/chatSession";
 import { describeActivity, mergeActivity } from "../lib/activity";
 import { usePresence } from "../hooks/usePresence";
+import ChatPanel from "../components/ChatPanel";
+import MembersPanel from "../components/MembersPanel";
 
 type Props = {
   token: string;
@@ -38,13 +58,16 @@ export default function WorkspacePage({
   const [status, setStatus] = useState<"connected" | "connecting" | "disconnected">("connecting");
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteStatus, setInviteStatus] = useState<string | null>(null);
-  const [inviteLoading, setInviteLoading] = useState(false);
+  const [role, setRole] = useState<Role | null>(null);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [chat, setChat] = useState<ChatState>({ messages: [], pending: [], olderCursor: null });
+  const [loadingOlderChat, setLoadingOlderChat] = useState(false);
   const [socket, setSocket] = useState<Socket | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const syncRef = useRef<DocSync | null>(null);
+  const chatRef = useRef<ChatSession | null>(null);
+  const roleRef = useRef<Role | null>(null);
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   // Latest callbacks, for socket handlers that outlive a render.
   const onBackRef = useRef(onBack);
@@ -56,7 +79,17 @@ export default function WorkspacePage({
 
   const loaded = workspace !== null;
   const workspaceName = workspace?.name;
-  const isOwner = workspace?.ownerId === user.id;
+  const readOnly = role === "viewer";
+
+  /** Applies a role from the server: viewers get a read-only editor. */
+  const applyRole = useCallback((next: Role) => {
+    const previous = roleRef.current;
+    roleRef.current = next;
+    setRole(next);
+    syncRef.current?.setReadOnly(next === "viewer");
+    // Promoted back to editor: the "view-only" notice no longer applies.
+    if (previous === "viewer" && next !== "viewer") setError(null);
+  }, []);
 
   usePresence(socket, workspaceId, containerRef);
 
@@ -71,7 +104,10 @@ export default function WorkspacePage({
     let cancelled = false;
     fetchWorkspace(token, workspaceId)
       .then(({ workspace }) => {
-        if (!cancelled) setWorkspace(workspace);
+        if (cancelled) return;
+        roleRef.current = workspace.role;
+        setRole(workspace.role);
+        setWorkspace(workspace);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -161,6 +197,22 @@ export default function WorkspacePage({
       }
     );
     syncRef.current = sync;
+    sync.setReadOnly(roleRef.current === "viewer");
+
+    const chatSession = new ChatSession(
+      {
+        send: (message, done) => {
+          socket
+            .timeout(ACK_TIMEOUT_MS)
+            .emit("chat:send", { workspaceId, ...message }, (err: Error | null, ack?: ChatAck) =>
+              done(err, ack)
+            );
+        }
+      },
+      setChat,
+      { selfId: user.id }
+    );
+    chatRef.current = chatSession;
 
     socket.on("connect", () => {
       setSocket(socket); // lets the presence hook emit cursor moves on this connection
@@ -172,6 +224,14 @@ export default function WorkspacePage({
     socket.on("disconnect", () => {
       setStatus("disconnected");
       sync.disconnected();
+      chatSession.disconnected();
+    });
+
+    // The server closes the connection when the login token expires.
+    socket.on("session:expired", () => {
+      sync.dispose();
+      chatSession.dispose();
+      onSessionExpiredRef.current();
     });
 
     socket.io.on("reconnect_attempt", () => setStatus("connecting"));
@@ -189,8 +249,24 @@ export default function WorkspacePage({
       if (payload.workspaceId !== workspaceId) return;
       setActivity(payload.activity ?? []);
       setActivityCursor(payload.activityCursor ?? null);
+      setMembers(payload.members ?? []);
+      if (payload.role) applyRole(payload.role);
       sync.sync(payload);
+      chatSession.load(payload.chat ?? [], payload.chatCursor ?? null);
       setSynced(true);
+    });
+
+    socket.on("chat:message", (payload: { workspaceId: string; message: ChatMessage }) => {
+      if (payload.workspaceId !== workspaceId) return;
+      chatSession.receive(payload.message);
+    });
+
+    // Someone was invited, removed, or had their role changed (maybe us).
+    socket.on("workspace:members", (payload: { workspaceId: string; members: Member[] }) => {
+      if (payload.workspaceId !== workspaceId) return;
+      setMembers(payload.members);
+      const me = payload.members.find((m) => m.id === user.id);
+      if (me) applyRole(me.role);
     });
 
     socket.on("workspace:update", (payload) => {
@@ -206,6 +282,7 @@ export default function WorkspacePage({
     socket.on("workspace:removed", (payload) => {
       if (payload.workspaceId !== workspaceId) return;
       sync.dispose();
+      chatSession.dispose();
       window.alert("This workspace was deleted or you no longer have access to it.");
       onBackRef.current();
     });
@@ -230,11 +307,13 @@ export default function WorkspacePage({
       // Best effort: push any unsent text before leaving.
       sync.flushNow();
       sync.dispose();
+      chatSession.dispose();
       socket.emit("workspace:leave", { workspaceId });
       socket.disconnect();
       syncRef.current = null;
+      chatRef.current = null;
     };
-  }, [token, workspaceId, loaded]);
+  }, [token, workspaceId, loaded, user.id, applyRole]);
 
   function handleChange(value: string) {
     setContent(value);
@@ -265,25 +344,36 @@ export default function WorkspacePage({
     }
   }
 
-  async function handleInvite(event: React.FormEvent) {
-    event.preventDefault();
-    if (!inviteEmail.trim()) return;
-    setInviteLoading(true);
-    setInviteStatus(null);
+  async function loadOlderChat() {
+    const cursor = chat.olderCursor;
+    if (!cursor) return;
+    setLoadingOlderChat(true);
     try {
-      const result = await inviteMember(token, workspaceId, inviteEmail.trim());
-      setInviteStatus(
-        result.added
-          ? `Added ${result.member.name} (${result.member.email})`
-          : `${result.member.email} is already a member`
-      );
-      setInviteEmail("");
+      const page = await fetchMessages(token, workspaceId, cursor);
+      chatRef.current?.addOlder(page.messages, page.nextCursor);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) onSessionExpired();
-      else setInviteStatus((err as Error).message);
+      else setError((err as Error).message);
     } finally {
-      setInviteLoading(false);
+      setLoadingOlderChat(false);
     }
+  }
+
+  /** Runs a member-management call; an expired session signs out, other errors are rethrown. */
+  async function manage<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) onSessionExpired();
+      throw err;
+    }
+  }
+
+  async function handleInvite(email: string, inviteRole: AssignableRole) {
+    const result = await manage(() => inviteMember(token, workspaceId, email, inviteRole));
+    return result.added
+      ? `Added ${result.member.name} (${result.member.email})`
+      : `${result.member.email} is already a member`;
   }
 
   if (loadError) {
@@ -327,7 +417,14 @@ export default function WorkspacePage({
             Back to dashboard
           </button>
           <h1 className="text-3xl font-display font-semibold text-fog">{workspace.name}</h1>
-          <p className="text-fog/60">Workspace version {synced ? version : "..."}</p>
+          <p className="text-fog/60">
+            Workspace version {synced ? version : "..."}
+            {role && (
+              <span className="ml-3 px-2 py-0.5 rounded-md bg-white/10 text-xs uppercase tracking-[0.2em] text-fog/70">
+                {role === "viewer" ? "View only" : role}
+              </span>
+            )}
+          </p>
         </div>
         <div className="flex items-center gap-3">
           <span
@@ -390,15 +487,23 @@ export default function WorkspacePage({
           <div className="flex items-center justify-between mb-4">
             <h2 className="font-display text-lg text-fog">Live Editor</h2>
             <span className="text-xs text-fog/60">
-              {!synced ? "Loading..." : dirty ? "Pending sync" : "All changes saved"}
+              {!synced
+                ? "Loading..."
+                : readOnly
+                  ? "View only: ask the owner for edit access"
+                  : dirty
+                    ? "Pending sync"
+                    : "All changes saved"}
             </span>
           </div>
           <textarea
             ref={textareaRef}
             aria-label="Document"
             aria-busy={!synced}
-            readOnly={!synced}
-            placeholder={synced ? "Start typing..." : "Loading..."}
+            readOnly={!synced || readOnly}
+            placeholder={
+              !synced ? "Loading..." : readOnly ? "Nothing here yet." : "Start typing..."
+            }
             maxLength={MAX_CONTENT_LENGTH}
             className="w-full min-h-[420px] bg-ink/60 border border-white/10 rounded-xl p-4 text-fog focus:outline-none focus:ring-2 focus:ring-neon/40"
             value={content}
@@ -409,6 +514,22 @@ export default function WorkspacePage({
               {error}
             </p>
           )}
+
+          <div className="mt-6">
+            <ChatPanel
+              state={chat}
+              selfId={user.id}
+              ready={synced && status === "connected"}
+              // send() returns null on success, so `??` would turn success into an error.
+              onSend={(text) =>
+                chatRef.current ? chatRef.current.send(text) : "Not connected yet."
+              }
+              onRetry={(clientId) => chatRef.current?.retry(clientId)}
+              onDiscard={(clientId) => chatRef.current?.discard(clientId)}
+              onLoadOlder={loadOlderChat}
+              loadingOlder={loadingOlderChat}
+            />
+          </div>
         </div>
 
         <div className="grid gap-6 content-start">
@@ -426,39 +547,20 @@ export default function WorkspacePage({
             </ul>
           </div>
 
-          <div className="bg-white/5 border border-white/10 rounded-2xl p-6">
-            <h2 className="font-display text-lg text-fog">Invite Collaborator</h2>
-            {isOwner ? (
-              <form className="mt-4 grid gap-3" onSubmit={handleInvite}>
-                <label className="grid gap-2 text-sm text-fog/80">
-                  Email
-                  <input
-                    type="email"
-                    className="h-11 rounded-lg bg-white/10 border border-white/10 px-4 text-fog focus:outline-none focus:ring-2 focus:ring-neon/40"
-                    value={inviteEmail}
-                    onChange={(event) => setInviteEmail(event.target.value)}
-                    required
-                  />
-                </label>
-                <button
-                  className="h-11 rounded-lg bg-neon text-ink font-semibold hover:brightness-110 transition"
-                  disabled={inviteLoading}
-                  type="submit"
-                >
-                  {inviteLoading ? "Inviting..." : "Invite"}
-                </button>
-                {inviteStatus && (
-                  <p className="text-sm text-fog/70" role="status">
-                    {inviteStatus}
-                  </p>
-                )}
-              </form>
-            ) : (
-              <p className="mt-4 text-sm text-fog/60">
-                Only the workspace owner can invite collaborators.
-              </p>
-            )}
-          </div>
+          {role && (
+            <MembersPanel
+              members={members}
+              selfId={user.id}
+              myRole={role}
+              onInvite={handleInvite}
+              onChangeRole={async (userId, nextRole) => {
+                await manage(() => updateMemberRole(token, workspaceId, userId, nextRole));
+              }}
+              onRemove={async (member) => {
+                await manage(() => removeMember(token, workspaceId, member.id));
+              }}
+            />
+          )}
 
           <div className="bg-white/5 border border-white/10 rounded-2xl p-6">
             <h2 className="font-display text-lg text-fog">Activity Log</h2>

@@ -1,9 +1,13 @@
 import { AddressInfo } from "net";
+import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server-core";
 import { io as ioClient, Socket as ClientSocket } from "socket.io-client";
 import { createServer } from "../src/app";
 import { loadConfig } from "../src/config/env";
+import { connectDb } from "../src/config/db";
+
+export const METRICS_TOKEN = "test-metrics-token-0123456789";
 
 export type TestContext = {
   baseUrl: string;
@@ -37,6 +41,9 @@ async function startMongo(): Promise<{ uri: string; stop: () => Promise<void> }>
   };
 }
 
+/** Every client socket a test opened, closed on teardown so a failed test can't hang the run. */
+const openSockets = new Set<ClientSocket>();
+
 export async function startTestServer(): Promise<TestContext> {
   const mongo = await startMongo();
   process.env.JWT_SECRET = "test-secret";
@@ -45,9 +52,11 @@ export async function startTestServer(): Promise<TestContext> {
     JWT_SECRET: "test-secret",
     NODE_ENV: "test",
     // Tests register many users from one IP.
-    AUTH_RATE_LIMIT_MAX: "10000"
+    AUTH_RATE_LIMIT_MAX: "10000",
+    METRICS_TOKEN
   } as NodeJS.ProcessEnv);
-  await mongoose.connect(config.mongoUri);
+  // Same connection setup as production (counts MongoDB writes for /metrics).
+  await connectDb(config.mongoUri);
   await mongoose.connection.syncIndexes();
 
   const { server, io } = createServer(config);
@@ -57,6 +66,8 @@ export async function startTestServer(): Promise<TestContext> {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     close: async () => {
+      for (const socket of openSockets) socket.disconnect();
+      openSockets.clear();
       io.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await mongo.stop();
@@ -97,13 +108,56 @@ export async function connectSocket(ctx: TestContext, token: string): Promise<Cl
   const socket = ioClient(ctx.baseUrl, {
     auth: { token },
     transports: ["websocket"],
-    forceNew: true
+    forceNew: true,
+    // Tests open a new socket when they want one; never retry in the background.
+    reconnection: false
   });
+  openSockets.add(socket);
   await new Promise<void>((resolve, reject) => {
     socket.once("connect", () => resolve());
     socket.once("connect_error", reject);
   });
   return socket;
+}
+
+/** Signs a token like the server does, but with a custom lifetime (e.g. already expired). */
+export function tokenFor(user: { id: string; email: string }, name: string, expiresIn: number) {
+  return jwt.sign({ id: user.id, name, email: user.email }, "test-secret", {
+    algorithm: "HS256",
+    expiresIn
+  });
+}
+
+/** Creates a workspace owned by `owner` and invites each of `people` with the given role. */
+export async function workspaceWith(
+  ctx: TestContext,
+  owner: { token: string },
+  people: { user: { email: string }; role: "editor" | "viewer" }[] = []
+) {
+  const created = await api(ctx, "/api/workspaces", {
+    method: "POST",
+    token: owner.token,
+    body: { name: "Doc" }
+  });
+  if (created.status !== 201) throw new Error(`create failed: ${JSON.stringify(created.body)}`);
+  const workspaceId = created.body.workspace.id as string;
+  for (const p of people) {
+    const res = await api(ctx, `/api/workspaces/${workspaceId}/invite`, {
+      method: "POST",
+      token: owner.token,
+      body: { email: p.user.email, role: p.role }
+    });
+    if (res.status !== 200) throw new Error(`invite failed: ${JSON.stringify(res.body)}`);
+  }
+  return workspaceId;
+}
+
+/** Connects and joins a workspace, resolving with the workspace:sync payload. */
+export async function joinWorkspace(ctx: TestContext, token: string, workspaceId: string) {
+  const socket = await connectSocket(ctx, token);
+  const sync = once(socket, "workspace:sync");
+  socket.emit("workspace:join", { workspaceId });
+  return { socket, sync: await sync };
 }
 
 export function once<T = any>(socket: ClientSocket, event: string, timeoutMs = 2000): Promise<T> {

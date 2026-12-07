@@ -1,21 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-
-const PASSWORD = "password123";
-
-function uniqueEmail(name: string) {
-  return `${name.toLowerCase()}_${Date.now()}_${Math.floor(Math.random() * 1e6)}@e2e.test`;
-}
-
-async function register(page: Page, name: string, email: string) {
-  await page.goto("/");
-  // In login mode the only "Register" button switches the form to sign-up.
-  await page.getByRole("button", { name: "Register", exact: true }).click();
-  await page.getByLabel("Name").fill(name);
-  await page.getByLabel("Email").fill(email);
-  await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Register", exact: true }).click();
-  await expect(page.getByRole("heading", { name: `Welcome, ${name}` })).toBeVisible();
-}
+import { expect, test } from "@playwright/test";
+import { PASSWORD, register, uniqueEmail } from "./helpers";
 
 test("two people edit the same workspace in real time", async ({ browser }) => {
   const alice = await (await browser.newContext()).newPage();

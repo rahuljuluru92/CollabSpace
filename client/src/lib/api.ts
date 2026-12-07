@@ -1,4 +1,12 @@
-import type { ActivityLog, User, Workspace, WorkspaceSummary } from "../types";
+import type {
+  ActivityLog,
+  AssignableRole,
+  ChatMessage,
+  Member,
+  User,
+  Workspace,
+  WorkspaceSummary
+} from "../types";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:3001";
 
@@ -82,13 +90,47 @@ export async function fetchActivity(token: string, workspaceId: string, before: 
   );
 }
 
-export async function inviteMember(token: string, workspaceId: string, email: string) {
-  return apiFetch<{ added: boolean; member: { id: string; name: string; email: string } }>(
+export async function fetchMessages(token: string, workspaceId: string, before: string) {
+  return apiFetch<{ messages: ChatMessage[]; nextCursor: string | null }>(
+    `/api/workspaces/${workspaceId}/messages?before=${encodeURIComponent(before)}`,
+    {},
+    token
+  );
+}
+
+export async function inviteMember(
+  token: string,
+  workspaceId: string,
+  email: string,
+  role: AssignableRole = "editor"
+) {
+  return apiFetch<{ added: boolean; member: Member }>(
     `/api/workspaces/${workspaceId}/invite`,
     {
       method: "POST",
-      body: JSON.stringify({ email })
+      body: JSON.stringify({ email, role })
     },
+    token
+  );
+}
+
+export async function updateMemberRole(
+  token: string,
+  workspaceId: string,
+  userId: string,
+  role: AssignableRole
+) {
+  return apiFetch<{ member: Member }>(
+    `/api/workspaces/${workspaceId}/members/${userId}`,
+    { method: "PATCH", body: JSON.stringify({ role }) },
+    token
+  );
+}
+
+export async function removeMember(token: string, workspaceId: string, userId: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/workspaces/${workspaceId}/members/${userId}`,
+    { method: "DELETE" },
     token
   );
 }
