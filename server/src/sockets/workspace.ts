@@ -1,14 +1,23 @@
 import { Server, Socket } from "socket.io";
 import { Workspace, WorkspaceDocument } from "../models/Workspace";
 import { activityPage, logActivity, shouldLogEdit } from "../services/activity";
-import { isWorkspaceMember } from "../services/workspaceSerializer";
-import { PresenceUpdatePayload, UpdateAck, WorkspaceSyncPayload } from "../types/events";
+import { chatPage, saveChatMessage } from "../services/chat";
+import { memberDetails } from "../services/members";
+import { can, canEditFilter, roleOf } from "../auth/permissions";
+import { ChatAck, PresenceUpdatePayload, UpdateAck, WorkspaceSyncPayload } from "../types/events";
 import { presenceJoin, presenceLeave, presenceUpdateCursor } from "./presence";
 import { runExclusive } from "./lock";
 import { tokenBucket } from "./rateLimit";
-import { isEditId, isObjectId, isValidContent, isValidCursor } from "../utils/validation";
+import {
+  isEditId,
+  isObjectId,
+  isValidChatText,
+  isValidContent,
+  isValidCursor
+} from "../utils/validation";
 import { lifecycle } from "../lifecycle";
 import { logger } from "../logger";
+import { metrics } from "../metrics";
 
 type Ack = (response: unknown) => void;
 
@@ -43,14 +52,22 @@ function readWorkspaceId(payload: unknown): string | null {
   return isObjectId(workspaceId) ? workspaceId : null;
 }
 
+/** Everything a client needs after joining (or rejoining) a workspace. */
 async function buildSync(
   workspace: WorkspaceDocument,
+  userId: string,
   pendingEditId: string | null = null
 ): Promise<WorkspaceSyncPayload> {
-  const { activity, nextCursor } = await activityPage({ workspaceId: workspace._id }, 25);
+  const [{ activity, nextCursor }, chat, members] = await Promise.all([
+    activityPage({ workspaceId: workspace._id }, 25),
+    chatPage({ workspaceId: workspace._id }, 30),
+    memberDetails(workspace)
+  ]);
 
   return {
     workspaceId: workspace.id,
+    role: roleOf(userId, workspace)!,
+    members,
     content: workspace.content,
     version: workspace.version,
     updatedAt: workspace.updatedAt.toISOString(),
@@ -61,18 +78,21 @@ async function buildSync(
         }
       : {}),
     activity,
-    activityCursor: nextCursor
+    activityCursor: nextCursor,
+    chat: chat.messages,
+    chatCursor: chat.nextCursor
   };
 }
 
 export default function workspaceSocket(io: Server, socket: Socket) {
   socket.data.userId = socket.user.id;
 
-  // Per-connection limits, far above what the real client sends (it debounces
+  // Per-connection limits, far above what the real client sends (it batches
   // edits and sends one at a time, and throttles cursors to 20/s).
   const allowJoin = tokenBucket(1, 5);
   const allowUpdate = tokenBucket(10, 20);
   const allowCursor = tokenBucket(30, 30);
+  const allowChat = tokenBucket(2, 8);
 
   safeHandler(socket, "workspace:join", async (payload) => {
     // While shutting down, the connection is about to close; the client rejoins elsewhere.
@@ -88,7 +108,7 @@ export default function workspaceSocket(io: Server, socket: Socket) {
       if (!socket.connected) return;
 
       const workspace = await Workspace.findById(workspaceId);
-      if (!workspace || !isWorkspaceMember(socket.user.id, workspace)) {
+      if (!workspace || !can(roleOf(socket.user.id, workspace), "workspace:read")) {
         socket.emit("workspace:removed", { workspaceId });
         return;
       }
@@ -114,18 +134,24 @@ export default function workspaceSocket(io: Server, socket: Socket) {
         });
       }
 
-      socket.emit("workspace:sync", await buildSync(workspace, pendingEditId));
+      socket.emit("workspace:sync", await buildSync(workspace, socket.user.id, pendingEditId));
     });
   });
 
   safeHandler(socket, "workspace:update", async (payload, ack) => {
     // Known not applied, so the client can simply retry (here or on the next server).
+    const reply = (response: UpdateAck) => {
+      metrics.inc("syncspace_doc_edits_total", {
+        outcome: response.ok ? "applied" : response.reason
+      });
+      ack?.(response);
+    };
     if (lifecycle.isShuttingDown()) {
-      ack?.({ ok: false, reason: "unavailable" } satisfies UpdateAck);
+      reply({ ok: false, reason: "unavailable" });
       return;
     }
     if (!allowUpdate()) {
-      ack?.({ ok: false, reason: "rate_limited" } satisfies UpdateAck);
+      reply({ ok: false, reason: "rate_limited" });
       return;
     }
     const workspaceId = readWorkspaceId(payload);
@@ -140,7 +166,7 @@ export default function workspaceSocket(io: Server, socket: Socket) {
       !Number.isInteger(version) ||
       (editId !== undefined && !isEditId(editId))
     ) {
-      ack?.({ ok: false, reason: "invalid" } satisfies UpdateAck);
+      reply({ ok: false, reason: "invalid" });
       return;
     }
 
@@ -149,13 +175,14 @@ export default function workspaceSocket(io: Server, socket: Socket) {
 
     const applied = await runExclusive(workspaceId, async () => {
       // Atomic compare-and-set: only applies if the client edited the latest
-      // version AND is still a member. Two concurrent writers cannot both win,
-      // even across several server instances.
+      // version AND (at this very moment) has a role that may edit. Two
+      // concurrent writers cannot both win, even across several server
+      // instances, and an edit cannot slip in after a demotion to viewer.
       const updated = await Workspace.findOneAndUpdate(
         {
           _id: workspaceId,
           version: baseVersion,
-          $or: [{ ownerId: userId }, { members: userId }]
+          ...canEditFilter(userId)
         },
         {
           $set: { content },
@@ -176,25 +203,30 @@ export default function workspaceSocket(io: Server, socket: Socket) {
 
       if (!updated) {
         const current = await Workspace.findById(workspaceId);
-        if (!current || !isWorkspaceMember(userId, current)) {
-          ack?.({ ok: false, reason: "forbidden" } satisfies UpdateAck);
+        const role = current ? roleOf(userId, current) : null;
+        if (!current || !can(role, "workspace:read")) {
+          reply({ ok: false, reason: "forbidden" });
+          return null;
+        }
+        if (!can(role, "document:edit")) {
+          reply({ ok: false, reason: "read_only" });
           return null;
         }
         // Stale version: hand back the latest state so the client can rebase.
         if (ack) {
-          ack({
+          reply({
             ok: false,
             reason: "conflict",
             content: current.content,
             version: current.version
-          } satisfies UpdateAck);
+          });
         } else {
-          socket.emit("workspace:sync", await buildSync(current));
+          socket.emit("workspace:sync", await buildSync(current, userId));
         }
         return null;
       }
 
-      ack?.({ ok: true, version: updated.version } satisfies UpdateAck);
+      reply({ ok: true, version: updated.version });
 
       // The sender already has this content; only others need it.
       socket.to(workspaceId).emit("workspace:update", {
@@ -215,6 +247,51 @@ export default function workspaceSocket(io: Server, socket: Socket) {
         metadata: { version: applied.version }
       });
     }
+  });
+
+  safeHandler(socket, "chat:send", async (payload, ack) => {
+    const reply = (response: ChatAck) => {
+      metrics.inc("syncspace_chat_messages_total", {
+        outcome: response.ok ? "stored" : response.reason
+      });
+      ack?.(response);
+    };
+    if (lifecycle.isShuttingDown()) {
+      reply({ ok: false, reason: "unavailable" });
+      return;
+    }
+    if (!allowChat()) {
+      reply({ ok: false, reason: "rate_limited" });
+      return;
+    }
+    const workspaceId = readWorkspaceId(payload);
+    const { text, clientId } = (payload ?? {}) as { text?: unknown; clientId?: unknown };
+    if (!workspaceId || !isValidChatText(text) || !isEditId(clientId)) {
+      reply({ ok: false, reason: "invalid" });
+      return;
+    }
+    // Only sockets that passed the access check in workspace:join are in the
+    // room; the role is checked again because it may have changed since.
+    if (!socket.rooms.has(workspaceId)) {
+      reply({ ok: false, reason: "forbidden" });
+      return;
+    }
+    const workspace = await Workspace.findById(workspaceId).select("ownerId members viewers");
+    if (!workspace || !can(roleOf(socket.user.id, workspace), "chat:send")) {
+      reply({ ok: false, reason: "forbidden" });
+      return;
+    }
+
+    const { message, created } = await saveChatMessage({
+      workspaceId,
+      userId: socket.user.id,
+      userName: socket.user.name,
+      text: text.trim(),
+      clientId
+    });
+    reply({ ok: true, message });
+    // A retry of a message that was already stored was already broadcast.
+    if (created) socket.to(workspaceId).emit("chat:message", { workspaceId, message });
   });
 
   safeHandler(socket, "cursor:update", (payload) => {

@@ -9,7 +9,10 @@ export interface WorkspaceDocument extends Document {
   _id: Types.ObjectId;
   name: string;
   ownerId: Types.ObjectId;
+  /** Everyone with access, owner included. */
   members: Types.ObjectId[];
+  /** Members with read-only access (a subset of `members`). See auth/permissions.ts. */
+  viewers: Types.ObjectId[];
   content: string;
   version: number;
   /** Ids of the last few applied edits, so a client whose ack was lost can find out if its edit landed. */
@@ -30,6 +33,7 @@ const workspaceSchema = new Schema<WorkspaceDocument>(
     name: { type: String, required: true, trim: true },
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     members: [{ type: Schema.Types.ObjectId, ref: "User", required: true }],
+    viewers: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: [] },
     content: { type: String, default: "" },
     version: { type: Number, default: 1 },
     recentEdits: { type: [recentEditSchema], default: [] }

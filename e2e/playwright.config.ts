@@ -1,4 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
+import { API_PORT, METRICS_TOKEN, WEB_PORT } from "./shared";
 
 /**
  * End-to-end tests against the real server and the production client build.
@@ -7,8 +8,6 @@ import { defineConfig, devices } from "@playwright/test";
  * server (`npm run build` in server/) and a client built with
  * VITE_API_URL / VITE_SOCKET_URL pointing at http://localhost:3101.
  */
-const API_PORT = 3101;
-const WEB_PORT = 4173;
 const mongoBase = process.env.E2E_MONGO_URI ?? "mongodb://localhost:27017";
 
 export default defineConfig({
@@ -35,6 +34,7 @@ export default defineConfig({
         JWT_SECRET: "e2e-secret",
         CLIENT_ORIGIN: `http://localhost:${WEB_PORT}`,
         AUTH_RATE_LIMIT_MAX: "1000",
+        METRICS_TOKEN,
         LOG_LEVEL: "warn"
       },
       reuseExistingServer: !process.env.CI,

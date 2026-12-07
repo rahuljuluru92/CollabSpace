@@ -4,6 +4,7 @@ import { socketAuth } from "../middleware/socketAuth";
 import workspaceSocket from "./workspace";
 import { setIo } from "./registry";
 import { logger } from "../logger";
+import { metrics } from "../metrics";
 
 export default function setupSockets(httpServer: HttpServer, corsOrigins: string[]) {
   const io = new Server(httpServer, {
@@ -17,7 +18,9 @@ export default function setupSockets(httpServer: HttpServer, corsOrigins: string
 
   io.on("connection", (socket: Socket) => {
     logger.debug({ socketId: socket.id, userId: socket.user.id }, "Socket connected");
+    metrics.inc("syncspace_socket_connections");
     socket.on("disconnect", (reason) => {
+      metrics.inc("syncspace_socket_connections", {}, -1);
       logger.debug({ socketId: socket.id, userId: socket.user.id, reason }, "Socket disconnected");
     });
     workspaceSocket(io, socket);

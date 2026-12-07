@@ -15,6 +15,27 @@ function entry(partial: Partial<ActivityLog>): ActivityLog {
 }
 
 describe("describeActivity", () => {
+  it("describes roles and removals", () => {
+    expect(
+      describeActivity(
+        entry({ action: "member:invited", metadata: { invitedName: "Bob", role: "viewer" } })
+      )
+    ).toBe("Alice invited Bob as a viewer");
+    expect(
+      describeActivity(
+        entry({ action: "member:role_changed", metadata: { targetName: "Bob", role: "editor" } })
+      )
+    ).toBe("Alice made Bob an editor");
+    expect(
+      describeActivity(
+        entry({ action: "member:role_changed", metadata: { targetName: "Bob", role: "viewer" } })
+      )
+    ).toBe("Alice made Bob a viewer");
+    expect(
+      describeActivity(entry({ action: "member:removed", metadata: { targetName: "Bob" } }))
+    ).toBe("Alice removed Bob");
+  });
+
   it("describes known actions", () => {
     expect(describeActivity(entry({ action: "workspace:created" }))).toBe(
       "Alice created the workspace"

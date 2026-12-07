@@ -189,6 +189,9 @@ export default function DashboardPage({ token, user, onOpen, onLogout }: Props) 
                 <div className="flex items-center justify-between">
                   <h3 className="text-base font-semibold text-fog">{workspace.name}</h3>
                   <div className="flex items-center gap-3">
+                    <span className="text-xs uppercase tracking-[0.2em] text-fog/50">
+                      {workspace.role}
+                    </span>
                     <span className="text-xs text-fog/50">v{workspace.version}</span>
                     <button
                       type="button"

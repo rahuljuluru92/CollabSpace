@@ -4,7 +4,7 @@ import { diff, merge, transformIndex } from "./textMerge";
 export type UpdateAck =
   | { ok: true; version: number }
   | { ok: false; reason: "conflict"; content: string; version: number }
-  | { ok: false; reason: "invalid" | "forbidden" | "error" }
+  | { ok: false; reason: "invalid" | "forbidden" | "read_only" | "error" }
   /** Not applied; safe to retry shortly. */
   | { ok: false; reason: "rate_limited" | "unavailable" };
 
@@ -39,6 +39,11 @@ export interface SyncListener {
 export type DocSyncOptions = {
   /** Wait this long after the last keystroke before sending. */
   debounceMs?: number;
+  /**
+   * Never hold unsent typing longer than this, even if the user never pauses,
+   * so collaborators keep seeing a fast typist's text.
+   */
+  maxWaitMs?: number;
   /** Reconnect if no workspace:sync arrives this long after joining. */
   syncTimeoutMs?: number;
   /** Wait this long before retrying an edit the server asked us to retry. */
@@ -54,12 +59,19 @@ function defaultId() {
 }
 
 const RECONNECTING = "Having trouble reaching the server. Reconnecting...";
+const READ_ONLY = "You have view-only access to this workspace.";
+
+/** Defaults, chosen with the typing benchmark in writeReduction.test.ts. */
+export const DEFAULT_DEBOUNCE_MS = 300;
+export const DEFAULT_MAX_WAIT_MS = 1_000;
 
 /**
  * Client side of document syncing.
  *
  * - `base` is the latest text the server confirmed, at `version`.
  * - `local` is what the user sees: `base` plus edits not yet confirmed.
+ * - Typing is batched: an edit is sent once the user pauses (`debounceMs`),
+ *   or after `maxWaitMs` of continuous typing, never once per keystroke.
  * - At most one edit is in flight. Each edit carries an id; if its ack is
  *   lost (timeout or disconnect), the next join names that id and the server
  *   says whether it was applied, so the edit is neither lost nor applied twice.
@@ -77,8 +89,12 @@ export class DocSync {
   private awaitingSync = true;
   private sendTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the oldest change not yet sent was typed (null: nothing waiting). */
+  private pendingSince: number | null = null;
+  private readOnly = false;
   private disposed = false;
   private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
   private readonly syncTimeoutMs: number;
   private readonly retryDelayMs: number;
   private readonly createId: () => string;
@@ -92,7 +108,8 @@ export class DocSync {
     this.local = initial.content;
     this.base = initial.content;
     this.version = initial.version;
-    this.debounceMs = options.debounceMs ?? 150;
+    this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+    this.maxWaitMs = Math.max(options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS, this.debounceMs);
     this.syncTimeoutMs = options.syncTimeoutMs ?? 10_000;
     this.retryDelayMs = options.retryDelayMs ?? 1_000;
     this.createId = options.createId ?? defaultId;
@@ -111,12 +128,28 @@ export class DocSync {
     return this.local !== this.base || this.inFlight !== null;
   }
 
-  /** The user edited the text. */
+  /** The user edited the text. Ignored (and reverted) while read-only. */
   localChange(text: string) {
     if (this.disposed) return;
+    if (this.readOnly) {
+      if (text !== this.local) this.listener.onRemoteText(this.local, (i) => i);
+      return;
+    }
     this.local = text;
+    this.pendingSince ??= Date.now();
     this.listener.onDirty(true);
     this.scheduleSend();
+  }
+
+  /**
+   * Viewers may not edit. Turning read-only on drops typing that was not sent
+   * yet (the server would refuse it); an edit already in flight is settled by
+   * its ack.
+   */
+  setReadOnly(readOnly: boolean) {
+    if (this.disposed || this.readOnly === readOnly) return;
+    this.readOnly = readOnly;
+    if (readOnly) this.discardUnsent();
   }
 
   /** The socket (re)connected. */
@@ -180,9 +213,28 @@ export class DocSync {
     this.clearSyncTimer();
   }
 
-  private scheduleSend(delayMs = this.debounceMs) {
+  /**
+   * Sends after `delayMs`, or by default after the debounce, but no later than
+   * `maxWaitMs` after the oldest unsent change.
+   */
+  private scheduleSend(delayMs?: number) {
     this.clearSendTimer();
-    this.sendTimer = setTimeout(() => this.flush(), delayMs);
+    let delay = delayMs ?? this.debounceMs;
+    if (delayMs === undefined && this.pendingSince !== null) {
+      const untilMaxWait = this.pendingSince + this.maxWaitMs - Date.now();
+      delay = Math.max(0, Math.min(delay, untilMaxWait));
+    }
+    this.sendTimer = setTimeout(() => this.flush(), delay);
+  }
+
+  private discardUnsent() {
+    this.clearSendTimer();
+    this.pendingSince = null;
+    if (this.local !== this.base) {
+      this.local = this.base;
+      this.listener.onRemoteText(this.base, (i) => Math.min(i, this.base.length));
+    }
+    if (!this.inFlight) this.listener.onDirty(false);
   }
 
   private clearSendTimer() {
@@ -201,13 +253,22 @@ export class DocSync {
 
   private flush() {
     this.clearSendTimer();
-    if (this.disposed || this.inFlight || this.awaitingSync || !this.transport.isConnected()) {
+    if (
+      this.disposed ||
+      this.readOnly ||
+      this.inFlight ||
+      this.awaitingSync ||
+      !this.transport.isConnected()
+    ) {
       return;
     }
     if (this.local === this.base) {
+      this.pendingSince = null;
       this.listener.onDirty(false);
       return;
     }
+    // Typing from now on starts a new batch.
+    this.pendingSince = null;
     const edit: OutgoingEdit = {
       editId: this.createId(),
       content: this.local,
@@ -243,6 +304,11 @@ export class DocSync {
     } else if (ack.reason === "rate_limited" || ack.reason === "unavailable") {
       // Not applied (server busy or restarting): try again shortly.
       this.scheduleSend(this.retryDelayMs);
+    } else if (ack.reason === "read_only") {
+      // Our role changed to viewer: the server refused the edit, so drop it.
+      this.readOnly = true;
+      this.discardUnsent();
+      this.listener.onError(READ_ONLY);
     } else {
       this.listener.onError(
         ack.reason === "forbidden"
@@ -275,6 +341,11 @@ export class DocSync {
   }
 
   private afterServerChange() {
+    if (this.readOnly && this.local !== this.base) {
+      // An edit sent before we became read-only landed: show the server's text.
+      this.local = this.base;
+      this.listener.onRemoteText(this.base, (i) => Math.min(i, this.base.length));
+    }
     if (this.local !== this.base) {
       this.listener.onDirty(true);
       this.scheduleSend();

@@ -283,6 +283,86 @@ describe("DocSync", () => {
     }
   });
 
+  it("keeps sending during continuous typing instead of waiting for a pause", () => {
+    const t = setup(); // debounce 100 ms, max wait 1000 ms
+    t.ready();
+    let text = "";
+    const sentAt: number[] = [];
+    for (let ms = 0; ms < 2500; ms += 50) {
+      text += "x";
+      t.type(text);
+      vi.advanceTimersByTime(50);
+      while (sentAt.length < t.sent.length) {
+        sentAt.push(ms + 50);
+        const s = t.sent[sentAt.length - 1];
+        s.done(null, { ok: true, version: s.edit.version + 1 });
+      }
+    }
+    // The user never paused for 100 ms, yet edits went out about once a second.
+    expect(sentAt.length).toBeGreaterThanOrEqual(2);
+    expect(sentAt[0]).toBeLessThanOrEqual(1000);
+    expect(sentAt[1] - sentAt[0]).toBeLessThanOrEqual(1000);
+  });
+
+  it("does not send typing while read-only, and puts the text back", () => {
+    const t = setup({ content: "abc", version: 1 });
+    t.ready({ content: "abc", version: 1 });
+    t.sync.setReadOnly(true);
+    t.type("abcX");
+    expect(t.view.text).toBe("abc");
+    vi.advanceTimersByTime(1000);
+    expect(t.sent).toHaveLength(0);
+    expect(t.sync.hasUnsavedChanges).toBe(false);
+
+    // Remote edits still arrive.
+    t.sync.remoteUpdate("abcd", 2);
+    expect(t.view.text).toBe("abcd");
+
+    t.sync.setReadOnly(false);
+    t.type("abcdY");
+    vi.advanceTimersByTime(100);
+    expect(t.lastSent().edit).toMatchObject({ content: "abcdY", version: 2 });
+  });
+
+  it("drops unsent typing when it becomes read-only", () => {
+    const t = setup({ content: "abc", version: 1 });
+    t.ready({ content: "abc", version: 1 });
+    t.type("abcX");
+    t.sync.setReadOnly(true);
+    expect(t.view.text).toBe("abc");
+    expect(t.view.dirty).toBe(false);
+    vi.advanceTimersByTime(1000);
+    expect(t.sent).toHaveLength(0);
+  });
+
+  it("stops editing when the server says the user is now a viewer", () => {
+    const t = setup({ content: "abc", version: 1 });
+    t.ready({ content: "abc", version: 1 });
+    t.type("abcX");
+    vi.advanceTimersByTime(100);
+    t.type("abcXY");
+    t.sent[0].done(null, { ok: false, reason: "read_only" });
+    expect(t.view.text).toBe("abc");
+    expect(t.view.error).toMatch(/view-only/);
+    expect(t.view.dirty).toBe(false);
+    t.type("abcZ");
+    vi.advanceTimersByTime(1000);
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it("shows the server's text if an edit in flight lands after becoming read-only", () => {
+    const t = setup({ content: "abc", version: 1 });
+    t.ready({ content: "abc", version: 1 });
+    t.type("abcX");
+    vi.advanceTimersByTime(100);
+    t.sync.setReadOnly(true);
+    t.sent[0].done(null, { ok: true, version: 2 });
+    expect(t.view.text).toBe("abcX");
+    expect(t.view.version).toBe(2);
+    expect(t.view.dirty).toBe(false);
+    expect(t.sync.hasUnsavedChanges).toBe(false);
+  });
+
   it("stops after dispose", () => {
     const t = setup();
     t.ready();

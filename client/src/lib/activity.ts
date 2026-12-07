@@ -10,8 +10,16 @@ export function describeActivity(entry: ActivityLog): string {
       return `${who} edited the document`;
     case "member:invited": {
       const invited = entry.metadata.invitedName ?? entry.metadata.invitedEmail ?? "someone";
-      return `${who} invited ${String(invited)}`;
+      return entry.metadata.role === "viewer"
+        ? `${who} invited ${String(invited)} as a viewer`
+        : `${who} invited ${String(invited)}`;
     }
+    case "member:role_changed": {
+      const target = String(entry.metadata.targetName ?? "someone");
+      return `${who} made ${target} ${entry.metadata.role === "viewer" ? "a viewer" : "an editor"}`;
+    }
+    case "member:removed":
+      return `${who} removed ${String(entry.metadata.targetName ?? "someone")}`;
     case "member:left":
       return `${who} left the workspace`;
     case "presence:joined":

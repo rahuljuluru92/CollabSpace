@@ -1,4 +1,4 @@
-import { describe, it, beforeEach } from "node:test";
+import { before, describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { loadConfig } from "../src/config/env";
 import { isEmail, isObjectId, isValidCursor } from "../src/utils/validation";
@@ -9,6 +9,21 @@ import { tokenBucket } from "../src/sockets/rateLimit";
 import { decodeCursor, encodeCursor, parseLimit } from "../src/utils/pagination";
 import { rateLimit } from "../src/middleware/rateLimit";
 import type { Request, Response } from "express";
+import jwt from "jsonwebtoken";
+import { Types } from "mongoose";
+import {
+  ASSIGNABLE_ROLES,
+  ROLES,
+  can,
+  canEditFilter,
+  isAssignableRole,
+  roleOf,
+  type Permission,
+  type Role
+} from "../src/auth/permissions";
+import { isValidChatText, LIMITS } from "../src/utils/validation";
+import { metrics } from "../src/metrics";
+import { signUser, verifyUserSession, verifyUserToken } from "../src/utils/jwt";
 
 describe("loadConfig", () => {
   it("rejects a bad rate-limit setting", () => {
@@ -219,5 +234,138 @@ describe("pagination", () => {
       decodeCursor(Buffer.from("abc:507f1f77bcf86cd799439011").toString("base64url")),
       null
     );
+  });
+});
+
+describe("permissions (RBAC matrix)", () => {
+  const expected: Record<Permission, Role[]> = {
+    "workspace:read": ["owner", "editor", "viewer"],
+    "document:edit": ["owner", "editor"],
+    "chat:read": ["owner", "editor", "viewer"],
+    "chat:send": ["owner", "editor", "viewer"],
+    "members:manage": ["owner"],
+    "workspace:delete": ["owner"],
+    "workspace:leave": ["editor", "viewer"]
+  };
+
+  it("grants exactly the expected permissions to each role", () => {
+    for (const [permission, allowed] of Object.entries(expected) as [Permission, Role[]][]) {
+      for (const role of ROLES) {
+        assert.equal(can(role, permission), allowed.includes(role), `${role} ${permission}`);
+      }
+    }
+  });
+
+  it("grants nothing to non-members", () => {
+    for (const permission of Object.keys(expected) as Permission[]) {
+      assert.equal(can(null, permission), false);
+      assert.equal(can(undefined, permission), false);
+    }
+  });
+
+  it("derives roles from the workspace document", () => {
+    const owner = new Types.ObjectId();
+    const editor = new Types.ObjectId();
+    const viewer = new Types.ObjectId();
+    const ws = { ownerId: owner, members: [owner, editor, viewer], viewers: [viewer] };
+    assert.equal(roleOf(owner.toString(), ws), "owner");
+    assert.equal(roleOf(editor.toString(), ws), "editor");
+    assert.equal(roleOf(viewer.toString(), ws), "viewer");
+    assert.equal(roleOf(new Types.ObjectId().toString(), ws), null);
+    // Older documents have no `viewers` field: their members are editors.
+    assert.equal(roleOf(editor.toString(), { ownerId: owner, members: [owner, editor] }), "editor");
+    // A stale `viewers` entry without membership grants nothing.
+    const stale = new Types.ObjectId();
+    assert.equal(roleOf(stale.toString(), { ...ws, viewers: [viewer, stale] }), null);
+  });
+
+  it("only lets the owner hand out editor and viewer", () => {
+    assert.deepEqual([...ASSIGNABLE_ROLES], ["editor", "viewer"]);
+    assert.equal(isAssignableRole("viewer"), true);
+    assert.equal(isAssignableRole("owner"), false);
+    assert.equal(isAssignableRole({ $ne: 1 }), false);
+  });
+
+  it("builds an atomic edit filter that excludes viewers", () => {
+    assert.deepEqual(canEditFilter("u1"), {
+      $or: [{ ownerId: "u1" }, { members: "u1", viewers: { $ne: "u1" } }]
+    });
+  });
+});
+
+describe("chat validation", () => {
+  it("accepts non-blank messages up to the limit", () => {
+    assert.equal(isValidChatText("hi"), true);
+    assert.equal(isValidChatText("  padded  "), true);
+    assert.equal(isValidChatText("x".repeat(LIMITS.chatMessageMax)), true);
+    assert.equal(isValidChatText("x".repeat(LIMITS.chatMessageMax + 1)), false);
+    assert.equal(isValidChatText("   \n\t "), false);
+    assert.equal(isValidChatText(""), false);
+    assert.equal(isValidChatText(42), false);
+    assert.equal(isValidChatText({ $gt: "" }), false);
+  });
+});
+
+describe("metrics", () => {
+  beforeEach(() => metrics.reset());
+
+  it("counts by label and renders the Prometheus text format", () => {
+    metrics.inc("syncspace_mongo_writes_total", { collection: "workspaces", op: "findAndModify" });
+    metrics.inc("syncspace_mongo_writes_total", { op: "findAndModify", collection: "workspaces" });
+    metrics.inc("syncspace_doc_edits_total", { outcome: "applied" }, 3);
+    assert.equal(
+      metrics.get("syncspace_mongo_writes_total", {
+        collection: "workspaces",
+        op: "findAndModify"
+      }),
+      2
+    );
+    const text = metrics.render();
+    assert.match(text, /# TYPE syncspace_mongo_writes_total counter/);
+    assert.match(
+      text,
+      /syncspace_mongo_writes_total\{collection="workspaces",op="findAndModify"\} 2/
+    );
+    assert.match(text, /syncspace_doc_edits_total\{outcome="applied"\} 3/);
+    assert.match(text, /syncspace_socket_connections 0/);
+  });
+});
+
+describe("jwt sessions", () => {
+  before(() => {
+    process.env.JWT_SECRET = "unit-secret";
+  });
+
+  it("returns the user and when the token expires", () => {
+    const token = signUser({ id: "u1", name: "A", email: "a@b.co" });
+    const session = verifyUserSession(token);
+    assert.ok(session);
+    assert.deepEqual(session.user, { id: "u1", name: "A", email: "a@b.co" });
+    const sevenDays = 7 * 24 * 3600 * 1000;
+    assert.ok(Math.abs(session.expiresAt - (Date.now() + sevenDays)) < 5000);
+  });
+
+  it("rejects expired, unsigned, wrongly signed and exp-less tokens", () => {
+    const payload = { id: "u1", name: "A", email: "a@b.co" };
+    const expired = jwt.sign(payload, "unit-secret", { algorithm: "HS256", expiresIn: -10 });
+    const otherKey = jwt.sign(payload, "other", { algorithm: "HS256", expiresIn: 60 });
+    const noExp = jwt.sign(payload, "unit-secret", { algorithm: "HS256" });
+    const none = jwt.sign(payload, "", { algorithm: "none" });
+    for (const token of [expired, otherKey, noExp, none, "garbage"]) {
+      assert.equal(verifyUserToken(token), null);
+    }
+  });
+});
+
+describe("loadConfig: metrics", () => {
+  it("leaves /metrics off by default and rejects short tokens", () => {
+    const base = { MONGO_URI: "m", JWT_SECRET: "x" };
+    assert.equal(loadConfig(base as NodeJS.ProcessEnv).metricsToken, null);
+    assert.throws(
+      () => loadConfig({ ...base, METRICS_TOKEN: "short" } as NodeJS.ProcessEnv),
+      /METRICS_TOKEN/
+    );
+    const on = loadConfig({ ...base, METRICS_TOKEN: "x".repeat(20) } as NodeJS.ProcessEnv);
+    assert.equal(on.metricsToken, "x".repeat(20));
   });
 });

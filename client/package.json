@@ -11,7 +11,8 @@
     "typecheck": "tsc -b",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "bench:writes": "vitest run src/lib/writeReduction.test.ts --silent=false"
   },
   "dependencies": {
     "@types/lodash": "^4.17.23",
@@ -41,6 +42,7 @@
     "node": ">=20.19"
   },
   "overrides": {
-    "minimatch@^10": "^11.0.4"
+    "minimatch@^10": "^11.0.4",
+    "ws": "^8.23.1"
   }
 }
