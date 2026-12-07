@@ -520,7 +520,10 @@ export default function WorkspacePage({
               state={chat}
               selfId={user.id}
               ready={synced && status === "connected"}
-              onSend={(text) => chatRef.current?.send(text) ?? "Not connected yet."}
+              // send() returns null on success, so `??` would turn success into an error.
+              onSend={(text) =>
+                chatRef.current ? chatRef.current.send(text) : "Not connected yet."
+              }
               onRetry={(clientId) => chatRef.current?.retry(clientId)}
               onDiscard={(clientId) => chatRef.current?.discard(clientId)}
               onLoadOlder={loadOlderChat}

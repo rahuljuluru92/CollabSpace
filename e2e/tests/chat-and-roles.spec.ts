@@ -13,15 +13,17 @@ test("team chat is live and survives a reload", async ({ browser }) => {
   await expect(bob.page.getByRole("textbox", { name: "Document" })).toBeEditable();
 
   // Alice sends; Bob sees it at once.
-  await alice.page.getByLabel("Message").fill("Standup in 5 minutes?");
+  await alice.page
+    .getByRole("textbox", { name: "Message", exact: true })
+    .fill("Standup in 5 minutes?");
   await alice.page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(bobChat).toContainText("Standup in 5 minutes?");
   await expect(bobChat).toContainText("Alice");
-  await expect(alice.page.getByLabel("Message")).toHaveValue("");
+  await expect(alice.page.getByRole("textbox", { name: "Message", exact: true })).toHaveValue("");
 
   // Bob answers with Enter.
-  await bob.page.getByLabel("Message").fill("Sounds good");
-  await bob.page.getByLabel("Message").press("Enter");
+  await bob.page.getByRole("textbox", { name: "Message", exact: true }).fill("Sounds good");
+  await bob.page.getByRole("textbox", { name: "Message", exact: true }).press("Enter");
   await expect(aliceChat).toContainText("Sounds good");
 
   // The conversation is stored, in order, and still there after a reload.
@@ -52,7 +54,7 @@ test("viewers are read-only, and role changes apply live", async ({ browser }) =
   await expect(carol.page.getByRole("button", { name: "Invite", exact: true })).toHaveCount(0);
 
   // Viewers can still chat.
-  await carol.page.getByLabel("Message").fill("Can I edit?");
+  await carol.page.getByRole("textbox", { name: "Message", exact: true }).fill("Can I edit?");
   await carol.page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(alice.page.getByRole("list", { name: "Chat messages" })).toContainText(
     "Can I edit?"

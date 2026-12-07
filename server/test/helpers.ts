@@ -41,6 +41,9 @@ async function startMongo(): Promise<{ uri: string; stop: () => Promise<void> }>
   };
 }
 
+/** Every client socket a test opened, closed on teardown so a failed test can't hang the run. */
+const openSockets = new Set<ClientSocket>();
+
 export async function startTestServer(): Promise<TestContext> {
   const mongo = await startMongo();
   process.env.JWT_SECRET = "test-secret";
@@ -63,6 +66,8 @@ export async function startTestServer(): Promise<TestContext> {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     close: async () => {
+      for (const socket of openSockets) socket.disconnect();
+      openSockets.clear();
       io.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await mongo.stop();
@@ -103,8 +108,11 @@ export async function connectSocket(ctx: TestContext, token: string): Promise<Cl
   const socket = ioClient(ctx.baseUrl, {
     auth: { token },
     transports: ["websocket"],
-    forceNew: true
+    forceNew: true,
+    // Tests open a new socket when they want one; never retry in the background.
+    reconnection: false
   });
+  openSockets.add(socket);
   await new Promise<void>((resolve, reject) => {
     socket.once("connect", () => resolve());
     socket.once("connect_error", reject);

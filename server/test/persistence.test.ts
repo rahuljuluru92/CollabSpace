@@ -36,15 +36,16 @@ describe("MongoDB write volume", () => {
 
     const docBefore = writes("workspaces", "findAndModify");
     const logBefore = writes("activitylogs", "insert");
-    for (let v = 1; v <= 25; v++) {
+    // 15 edits: within the per-socket burst limit (20), so none are rate-limited.
+    for (let v = 1; v <= 15; v++) {
       const ack = await socket
         .timeout(2000)
         .emitWithAck("workspace:update", { workspaceId, content: `text ${v}`, version: v });
       assert.deepEqual(ack, { ok: true, version: v + 1 });
     }
     // One atomic findOneAndUpdate per edit: no read-modify-write, no extra saves.
-    assert.equal(writes("workspaces", "findAndModify") - docBefore, 25);
-    // Activity for those 25 edits is throttled to a single entry.
+    assert.equal(writes("workspaces", "findAndModify") - docBefore, 15);
+    // Activity for those 15 edits is throttled to a single entry.
     assert.equal(writes("activitylogs", "insert") - logBefore, 1);
     socket.disconnect();
   });
